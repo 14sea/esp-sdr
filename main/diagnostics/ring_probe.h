@@ -115,10 +115,16 @@ typedef struct {
     uint32_t hi_changed,hi_first,hi_last,tail_changed,lohead_changed,lohead_first;
 } b2_result_t;
 static b2_result_t b2;
-static uint32_t b2_tail_save[B2_TAIL_WORDS];
+/* The stack and the ROM-area copy sit in LP SRAM (0x50000000, 16 KiB, otherwise
+ * unused), not in bank-0 BSS: the CPU keeps access to it whichever RF bank is
+ * owned. Idea from hpux735's fix/c5-continuous-capture (02ba318). Not retained
+ * data: every command writes before it reads. */
+static RTC_NOINIT_ATTR uint32_t b2_tail_save[B2_TAIL_WORDS];
 static uint32_t b2_lohead_save[B2_HEAD_WORDS];
 static uint32_t b2_hihead_save[B2_HEAD_WORDS];
-static uint32_t b2_stack[512] __attribute__((aligned(16)));
+#define B2_STACK_WORDS 1024u /* 4 KiB; was 2 KiB in bank 0 */
+static RTC_NOINIT_ATTR uint32_t b2_stack[B2_STACK_WORDS] __attribute__((aligned(16)));
+_Static_assert(sizeof(b2_tail_save) + sizeof(b2_stack) <= 0x3fe0, "LP SRAM is 16 KiB less the reserved tail");
 static uint32_t IRAM_ATTR b2_sum_lo(void) {
     uint32_t h=2166136261u;
     for(unsigned j=0;j<16384u;j++)h=(h^B2_LO[j])*16777619u;

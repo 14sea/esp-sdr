@@ -18,13 +18,7 @@
 #include <stdio.h>
 #include <string.h>
 
-#if defined(RING_PROBE) && CONFIG_IDF_TARGET_ESP32C5
-/* c5-ring-bank2 experiment: halve the spectrum buffers to free bank-0 SRAM for the
- * bank-2 ring (static stack and ROM-area save buffer must live in bank 0). */
-#define MAX_FFT 512u     /* 1024 first; 512 frees room for an 8 KiB C5IQS output queue */
-#else
-#define MAX_FFT 2048u
-#endif
+#define MAX_FFT      2048u
 #define HEADER_BYTES 28u
 #if CONFIG_IDF_TARGET_ESP32C2
 /* Quiescent during RF capture; keep heap/stacks in the other SRAM banks. */
@@ -32,6 +26,23 @@
 #else
 #define SPEC_STORAGE
 #endif
+#if defined(RING_PROBE) && CONFIG_IDF_TARGET_ESP32C5
+/* c5-ring-bank2 experiment: the snapshot workspace lives in the lower 64 KiB of
+ * RF bank 1 (reserved from the heap by chip.h, unused by the finite writer, which
+ * fills 0x40830000 upward). That frees bank-0 BSS for the C5IQS queue without
+ * shrinking MAX_FFT. Layout as in hpux735's fix/c5-continuous-capture (02ba318).
+ * Only touched while the CPU owns bank 1, i.e. after a finite capture returns. */
+static int16_t *const fft_data = (int16_t *)0x40820000;
+static int16_t *const window = (int16_t *)0x40822000;
+static union {
+    float *mean;
+    uint32_t *maximum;
+} powers = {.mean = (float *)0x40823000};
+static uint8_t *const frame = (uint8_t *)0x40825000;
+_Static_assert(2 * MAX_FFT * sizeof(int16_t) <= 0x2000 && MAX_FFT * sizeof(int16_t) <= 0x1000 &&
+                   MAX_FFT * sizeof(float) <= 0x2000 && 0x40825000u + HEADER_BYTES + MAX_FFT + 4 <= 0x40830000u,
+               "C5 snapshot workspace overlaps itself or the finite capture");
+#else
 static int16_t fft_data[2 * MAX_FFT] __attribute__((aligned(16))) SPEC_STORAGE;
 static int16_t window[MAX_FFT] SPEC_STORAGE;
 /* Same workspace size for both detectors. Max-hold never needs floats;
@@ -41,6 +52,7 @@ static union {
     uint32_t maximum[MAX_FFT];
 } powers SPEC_STORAGE;
 static uint8_t frame[HEADER_BYTES + MAX_FFT + 4] SPEC_STORAGE;
+#endif
 static unsigned setup_n;
 static bool ready;
 spectrum_workspace_t spectrum_workspace(void) {
@@ -159,7 +171,7 @@ static size_t pack_spectrum(unsigned n, unsigned log2n, unsigned det, unsigned m
         bin ^= bit;
     }
     put32(HEADER_BYTES + n, esp_rom_crc32_le(0, frame, HEADER_BYTES + n));
-    memset(&powers, 0, n * sizeof(float));
+    memset(powers.mean, 0, n * sizeof(float));
     return HEADER_BYTES + n + 4;
 }
 
@@ -191,6 +203,9 @@ bool spectrum_command(const char *line, unsigned frequency_mhz, spectrum_acquire
         send_text("ERR spec_args\n");
         return true;
     }
+#if defined(RING_PROBE) && CONFIG_IDF_TARGET_ESP32C5
+    setup_n = 0; /* RINGHALF may have written over the window in bank 1 */
+#endif
     spectrum_fft_init();
     if (!ready) {
         send_text("ERR spectrum_memory\n");
@@ -216,7 +231,7 @@ bool spectrum_command(const char *line, unsigned frequency_mhz, spectrum_acquire
     uint8_t gain = 0;
     uint64_t index = 0;
     spectrum_output_t out = {.frames = &frames, .progress = start};
-    memset(&powers, 0, n * sizeof(float));
+    memset(powers.mean, 0, n * sizeof(float));
     do {
         if (burst_serial_stop_requested()) {
             stopped = true;
