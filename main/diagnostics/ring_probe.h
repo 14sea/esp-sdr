@@ -3,9 +3,289 @@
  * are handed to RF. The writer is stopped before returning to the scheduler. */
 #ifdef RING_PROBE
 #include "esp_cpu.h"
+#if CONFIG_IDF_TARGET_ESP32C5
+/* RINGHALF <rate> <write>: local experiment (branch c5-ring-half-experiment).
+ * The C5 ring writer fills the upper 64 KiB of RF bank 1 (IQ_BUFFER, 0x40830000);
+ * the lower 64 KiB (0x40820000) is reserved for RF but unused. Question: while
+ * RF owns bank 1, can the CPU still read (and with <write>=1, write) the lower
+ * half? Only bank 1 is touched; banks 0 and 2 (code, heap, ROM data) never are.
+ * Interrupts are masked for 1 ms, as in RINGPROBE. */
+#define HALF_LO ((volatile uint32_t *)0x40820000u)
+#define HALF_HI ((volatile uint32_t *)0x40830000u)
+#define HALF_WORDS 16384u
+#define HALF_MARK(j) (0xC0DE0000u|(j))
+static bool ring_half_command(const char *line) {
+    unsigned rate,write; char extra;
+    if(sscanf(line,"RINGHALF %u %u %c",&rate,&write,&extra)!=2)return false;
+    if(rate>5 || write>1){reply("ERR args\n");return true;}
+    const uint32_t *data;unsigned elapsed;
+    if(!spectrum_acquire(256,rate,&data,&elapsed))return true;   /* sets up the dump engine */
+    const uint32_t cr=0x600a9004,wr=0x600a9008,own_reg=SRAM_OWNER_REG;
+    for(unsigned j=0;j<HALF_WORDS;j++){HALF_LO[j]=HALF_MARK(j);HALF_HI[j]=0xa5c33c5au;}
+    uint32_t lo_during[6],hi_during[4];
+    unsigned irq=portSET_INTERRUPT_MASK_FROM_ISR();
+    uint32_t owner=REG_READ(own_reg),select=(owner&~0xf00u)|0x10200u;
+    REG_WRITE(cr,0);REG_WRITE(own_reg,select);(void)REG_READ(own_reg);
+    uint32_t ctrl=16384u|BIT(17);
+    REG_WRITE(cr,ctrl|BIT(18));REG_WRITE(cr,ctrl);
+    unsigned start=esp_cpu_get_cycle_count();
+    REG_WRITE(cr,ctrl|BIT(31));
+    while(esp_cpu_get_cycle_count()-start<CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ*200u){}
+    for(unsigned j=0;j<4;j++){lo_during[j]=HALF_LO[j];hi_during[j]=HALF_HI[j];}
+    lo_during[4]=HALF_LO[8000];lo_during[5]=HALF_LO[HALF_WORDS-1];
+    if(write)HALF_LO[100]=0x12345678u;
+    unsigned idx_mid=REG_READ(wr)&0x1ffffu;
+    while(esp_cpu_get_cycle_count()-start<CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ*1000u){}
+    unsigned idx_end=REG_READ(wr)&0x1ffffu;
+    REG_WRITE(cr,0);REG_WRITE(own_reg,owner);(void)REG_READ(own_reg);
+    portCLEAR_INTERRUPT_MASK_FROM_ISR(irq);
+    unsigned lo_ok=0,lo_changed=0,lo_first=HALF_WORDS,hi_changed=0;
+    const unsigned at[6]={0,1,2,3,8000,HALF_WORDS-1};
+    for(unsigned j=0;j<6;j++)if(lo_during[j]==HALF_MARK(at[j]))lo_ok++;
+    for(unsigned j=0;j<HALF_WORDS;j++){
+        if(!(write && j==100) && HALF_LO[j]!=HALF_MARK(j)){lo_changed++;if(lo_first==HALF_WORDS)lo_first=j;}
+        if(HALF_HI[j]!=0xa5c33c5au)hi_changed++;
+    }
+    char t[200];
+    snprintf(t,sizeof(t),"RINGHALF %u %u lo_ok_during %u/6 lo_changed %u first %u hi_changed %u write_kept %u idx %u %u\n",
+        rate,write,lo_ok,lo_changed,lo_first,hi_changed,write?(unsigned)(HALF_LO[100]==0x12345678u):2u,idx_mid,idx_end);
+    reply(t);
+    snprintf(t,sizeof(t),"RINGHALFW lo %08lx %08lx %08lx %08lx %08lx %08lx hi %08lx %08lx %08lx %08lx\n",
+        (unsigned long)lo_during[0],(unsigned long)lo_during[1],(unsigned long)lo_during[2],(unsigned long)lo_during[3],
+        (unsigned long)lo_during[4],(unsigned long)lo_during[5],
+        (unsigned long)hi_during[0],(unsigned long)hi_during[1],(unsigned long)hi_during[2],(unsigned long)hi_during[3]);
+    reply(t);
+    return true;
+}
+/* MEMINFO: where the heap and this task's stack live, per 64 KiB of SRAM.
+ * Read-only. Needed before handing RF bank 2 (0x40840000-0x4085ffff) to the ring:
+ * RF writes its upper half, and the CPU cannot touch the whole bank while RF owns it. */
+#include "esp_heap_caps.h"
+#define MEM_RANGES 5
+static const uint32_t mem_lo[MEM_RANGES]={0x40800000u,0x40820000u,0x40840000u,0x40850000u,0x4085c5a0u};
+static const uint32_t mem_hi[MEM_RANGES]={0x40820000u,0x40840000u,0x40850000u,0x4085c5a0u,0x40860000u};
+typedef struct {uint32_t used[MEM_RANGES],free_[MEM_RANGES],blocks[MEM_RANGES],top_used;} mem_walk_t;
+static bool mem_walk_cb(walker_heap_into_t heap,walker_block_info_t b,void *user) {
+    mem_walk_t *w=user;uint32_t a=(uint32_t)b.ptr;
+    for(unsigned r=0;r<MEM_RANGES;r++)if(a>=mem_lo[r]&&a<mem_hi[r]){
+        if(b.used){w->used[r]+=b.size;w->blocks[r]++;if(a+b.size>w->top_used)w->top_used=a+b.size;}
+        else w->free_[r]+=b.size;
+    }
+    return true;
+}
+static bool mem_info_command(const char *line) {
+    if(strcmp(line,"MEMINFO"))return false;
+    mem_walk_t w={0};heap_caps_walk_all(mem_walk_cb,&w);
+    uint32_t sp;__asm__ volatile("mv %0, sp":"=r"(sp));
+    char t[240];
+    snprintf(t,sizeof(t),"MEMINFO free %u min %u largest %u sp %08lx stack_hwm %u top_used %08lx\n",
+        (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT),(unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_8BIT),
+        (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT),(unsigned long)sp,
+        (unsigned)uxTaskGetStackHighWaterMark(NULL),(unsigned long)w.top_used);
+    reply(t);
+    for(unsigned r=0;r<MEM_RANGES;r++){
+        snprintf(t,sizeof(t),"MEMRANGE %08lx-%08lx used %lu blocks %lu free %lu\n",(unsigned long)mem_lo[r],(unsigned long)mem_hi[r],
+            (unsigned long)w.used[r],(unsigned long)w.blocks[r],(unsigned long)w.free_[r]);
+        reply(t);
+    }
+    return true;
+}
+/* RINGB2 <rate> <pairs> <bank_bits>: first hand-over of RF bank 2 to the dump engine.
+ *   - Heap is kept out of 0x40850000-0x4085f000 (reservation below). It ends below
+ *     the ROM's dram0_rtos_reserved_start (0x4085f4f8 on rev v1.2), so no overlap.
+ *   - 0x4085f000-0x40860000 (ROM runtime data + a small heap tail) is saved to bank 0
+ *     and restored; so are the first 1 KiB of both candidate write targets
+ *     (bank-2 start 0x40840000, live heap, and +0x10000 = 0x40850000).
+ *   - Interrupts are masked first, then the stack moves to bank 0: while RF owns
+ *     bank 2 the CPU cannot touch it, and this task's stack lives there.
+ *   - Everything inside runs from IRAM with bank-0 data only; no ROM calls.
+ * Use <pairs>=256 until the write target is known. */
+#include "heap_memory_layout.h"
+extern void esp_hw_stack_guard_monitor_start(void);   /* esp_private/hw_stack_guard.h */
+extern void esp_hw_stack_guard_monitor_stop(void);
+SOC_RESERVE_MEMORY_REGION(0x40850000, 0x4085f000, c5_ring_bank2);
+#define B2_LO ((volatile uint32_t *)0x40840000u)
+#define B2_HI ((volatile uint32_t *)0x40850000u)
+#define B2_HI_WORDS ((0x4085f000u-0x40850000u)/4u)
+#define B2_TAIL ((volatile uint32_t *)0x4085f000u)
+#define B2_TAIL_WORDS 1024u
+#define B2_HEAD_WORDS 64u      /* was 256: bank-0 space for C5IQS; RINGB2 showed RF never writes there */
+typedef struct {
+    uint32_t pairs,bits,idx_mid,idx_end,lo_sum_before,lo_sum_after,lo_sum_during,during[4],hi_during[4];
+    uint32_t hi_changed,hi_first,hi_last,tail_changed,lohead_changed,lohead_first;
+} b2_result_t;
+static b2_result_t b2;
+static uint32_t b2_tail_save[B2_TAIL_WORDS];
+static uint32_t b2_lohead_save[B2_HEAD_WORDS];
+static uint32_t b2_hihead_save[B2_HEAD_WORDS];
+static uint32_t b2_stack[512] __attribute__((aligned(16)));
+static uint32_t IRAM_ATTR b2_sum_lo(void) {
+    uint32_t h=2166136261u;
+    for(unsigned j=0;j<16384u;j++)h=(h^B2_LO[j])*16777619u;
+    return h;
+}
+static void IRAM_ATTR b2_run(void) {
+    b2.lo_sum_before=b2_sum_lo();
+    for(unsigned j=0;j<B2_TAIL_WORDS;j++)b2_tail_save[j]=B2_TAIL[j];
+    for(unsigned j=0;j<B2_HEAD_WORDS;j++){b2_lohead_save[j]=B2_LO[j];b2_hihead_save[j]=B2_HI[j];}
+    for(unsigned j=0;j<B2_HI_WORDS;j++)B2_HI[j]=0xa5c33c5au;   /* reserved: ours */
+    const uint32_t cr=0x600a9004,wr=0x600a9008,own_reg=SRAM_OWNER_REG;
+    uint32_t owner=REG_READ(own_reg),select=(owner&~0xf00u)|b2.bits;
+    REG_WRITE(cr,0);REG_WRITE(own_reg,select);(void)REG_READ(own_reg);
+    uint32_t ctrl=b2.pairs|BIT(17);
+    REG_WRITE(cr,ctrl|BIT(18));REG_WRITE(cr,ctrl);
+    unsigned start=esp_cpu_get_cycle_count();
+    REG_WRITE(cr,ctrl|BIT(31));
+    while(esp_cpu_get_cycle_count()-start<CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ*200u){}
+    for(unsigned j=0;j<4;j++){b2.during[j]=B2_LO[j];b2.hi_during[j]=B2_HI[j];}
+    b2.lo_sum_during=b2_sum_lo();   /* whole lower half while RF owns bank 2 */
+    b2.idx_mid=REG_READ(wr)&0x1ffffu;
+    while(esp_cpu_get_cycle_count()-start<CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ*1000u){}
+    b2.idx_end=REG_READ(wr)&0x1ffffu;
+    REG_WRITE(cr,0);REG_WRITE(own_reg,owner);(void)REG_READ(own_reg);
+    b2.hi_changed=0;b2.hi_first=~0u;b2.hi_last=0;
+    for(unsigned j=0;j<B2_HI_WORDS;j++)if(B2_HI[j]!=0xa5c33c5au){b2.hi_changed++;if(b2.hi_first==~0u)b2.hi_first=j;b2.hi_last=j;}
+    b2.tail_changed=0;
+    for(unsigned j=0;j<B2_TAIL_WORDS;j++)if(B2_TAIL[j]!=b2_tail_save[j])b2.tail_changed++;
+    b2.lohead_changed=0;b2.lohead_first=~0u;
+    for(unsigned j=0;j<B2_HEAD_WORDS;j++)if(B2_LO[j]!=b2_lohead_save[j]){b2.lohead_changed++;if(b2.lohead_first==~0u)b2.lohead_first=j;}
+    for(unsigned j=0;j<B2_TAIL_WORDS;j++)B2_TAIL[j]=b2_tail_save[j];
+    for(unsigned j=0;j<B2_HEAD_WORDS;j++)B2_LO[j]=b2_lohead_save[j];
+    b2.lo_sum_after=b2_sum_lo();
+}
+/* RINGROT <rate> <k1> <k2> <kend>: switch the running writer bank1 -> bank2 at ring
+ * index k1, back to bank1 at k2, stop at kend (all < 16384, no wrap). Gapless
+ * switching shows as complementary written ranges: bank1 [0,a)+[b,end), bank2 [a,b). */
+#define ROT_B1 ((volatile uint32_t *)0x40830000u)
+#define ROT_SEGS 4
+typedef struct {uint32_t first[ROT_SEGS],last[ROT_SEGS],n,count;} rot_segs_t;
+static struct {
+    uint32_t k1,k2,kend,sw1_before,sw1_after,sw2_before,sw2_after,idx_end,tail_changed,lo_sum_before,lo_sum_after,timeout;
+    rot_segs_t s1,s2;
+} rot;
+static void IRAM_ATTR rot_segments(volatile uint32_t *p,unsigned words,rot_segs_t *s) {
+    s->n=0;s->count=0;bool in=false;
+    for(unsigned j=0;j<words;j++){
+        bool c=p[j]!=0xa5c33c5au;
+        if(c){s->count++;if(!in){if(s->n<ROT_SEGS)s->first[s->n]=j;in=true;}}
+        else if(in){if(s->n<ROT_SEGS)s->last[s->n]=j-1;s->n++;in=false;}
+    }
+    if(in){if(s->n<ROT_SEGS)s->last[s->n]=words-1;s->n++;}
+}
+static uint32_t IRAM_ATTR rot_wait(uint32_t target,unsigned start) {
+    uint32_t i;
+    do{i=REG_READ(0x600a9008)&0x1ffffu;}
+    while(i<target && esp_cpu_get_cycle_count()-start<CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ*20000u);
+    if(i<target)rot.timeout++;
+    return i;
+}
+static void IRAM_ATTR rot_run(void) {
+    rot.lo_sum_before=b2_sum_lo();
+    for(unsigned j=0;j<B2_TAIL_WORDS;j++)b2_tail_save[j]=B2_TAIL[j];
+    for(unsigned j=0;j<16384u;j++)ROT_B1[j]=0xa5c33c5au;
+    for(unsigned j=0;j<B2_HI_WORDS;j++)B2_HI[j]=0xa5c33c5au;
+    const uint32_t cr=0x600a9004,own_reg=SRAM_OWNER_REG;
+    uint32_t owner=REG_READ(own_reg),base=owner&~0xf00u;
+    REG_WRITE(cr,0);REG_WRITE(own_reg,base|0x10200u);(void)REG_READ(own_reg);
+    uint32_t ctrl=16384u|BIT(17);
+    REG_WRITE(cr,ctrl|BIT(18));REG_WRITE(cr,ctrl);
+    unsigned start=esp_cpu_get_cycle_count();
+    REG_WRITE(cr,ctrl|BIT(31));
+    rot.sw1_before=rot_wait(rot.k1,start);
+    REG_WRITE(own_reg,base|0x10400u);(void)REG_READ(own_reg);
+    rot.sw1_after=REG_READ(0x600a9008)&0x1ffffu;
+    rot.sw2_before=rot_wait(rot.k2,start);
+    REG_WRITE(own_reg,base|0x10200u);(void)REG_READ(own_reg);
+    rot.sw2_after=REG_READ(0x600a9008)&0x1ffffu;
+    rot.idx_end=rot_wait(rot.kend,start);
+    REG_WRITE(cr,0);REG_WRITE(own_reg,owner);(void)REG_READ(own_reg);
+    rot_segments(ROT_B1,16384u,&rot.s1);
+    rot_segments(B2_HI,B2_HI_WORDS,&rot.s2);
+    rot.tail_changed=0;
+    for(unsigned j=0;j<B2_TAIL_WORDS;j++)if(B2_TAIL[j]!=b2_tail_save[j])rot.tail_changed++;
+    for(unsigned j=0;j<B2_TAIL_WORDS;j++)B2_TAIL[j]=b2_tail_save[j];
+    rot.lo_sum_after=b2_sum_lo();
+}
+static void rot_print(const char *name,const rot_segs_t *s) {
+    char t[200];int n=snprintf(t,sizeof(t),"RINGROT %s count %lu segs %lu",name,(unsigned long)s->count,(unsigned long)s->n);
+    for(unsigned i=0;i<s->n && i<ROT_SEGS;i++)n+=snprintf(t+n,sizeof(t)-n," [%lu,%lu]",(unsigned long)s->first[i],(unsigned long)s->last[i]);
+    snprintf(t+n,sizeof(t)-n,"\n");reply(t);
+}
+/* Call fn on a bank-0 stack. Caller-saved registers are clobbered by the call. */
+static void IRAM_ATTR b2_call_on_stack(uint32_t *top,void (*fn)(void)) {
+    __asm__ volatile(
+        "mv s1, sp\n"
+        "mv sp, %0\n"
+        "jalr ra, %1, 0\n"
+        "mv sp, s1\n"
+        :: "r"(top),"r"(fn)
+        : "s1","ra","t0","t1","t2","t3","t4","t5","t6","a0","a1","a2","a3","a4","a5","a6","a7","memory");
+}
+static bool ring_b2_command(const char *line) {
+    unsigned rate,pairs,bits; char extra;
+    if(sscanf(line,"RINGB2 %u %u %x %c",&rate,&pairs,&bits,&extra)!=3)return false;
+    if(rate>5 || (pairs!=256 && pairs!=16384) || (bits&~0x1ff00u)){reply("ERR args\n");return true;}
+    const uint32_t *data;unsigned elapsed;
+    if(!spectrum_acquire(256,rate,&data,&elapsed))return true;   /* sets up the dump engine */
+    memset(&b2,0,sizeof(b2));b2.pairs=pairs;b2.bits=bits;
+    unsigned irq=portSET_INTERRUPT_MASK_FROM_ISR();
+    /* The hardware stack guard bounds sp to this task's stack (in bank 2):
+     * pause it while sp is on the bank-0 stack (first try faulted here). */
+    esp_hw_stack_guard_monitor_stop();
+    b2_call_on_stack(b2_stack+sizeof(b2_stack)/sizeof(b2_stack[0]),b2_run);
+    esp_hw_stack_guard_monitor_start();
+    portCLEAR_INTERRUPT_MASK_FROM_ISR(irq);
+    char t[240];
+    snprintf(t,sizeof(t),"RINGB2 %u %u %lx idx %lu %lu hi_changed %lu first %ld last %lu tail_changed %lu lohead_changed %lu first %ld lo_sum %s\n",
+        rate,pairs,(unsigned long)bits,(unsigned long)b2.idx_mid,(unsigned long)b2.idx_end,(unsigned long)b2.hi_changed,
+        (long)(int32_t)b2.hi_first,(unsigned long)b2.hi_last,(unsigned long)b2.tail_changed,(unsigned long)b2.lohead_changed,
+        (long)(int32_t)b2.lohead_first,b2.lo_sum_before==b2.lo_sum_after?"same":"CHANGED");
+    reply(t);
+    snprintf(t,sizeof(t),"RINGB2W lo_during %08lx %08lx (saved %08lx %08lx) lo_sum_during %s hi_during %08lx %08lx heap_ok %d\n",
+        (unsigned long)b2.during[0],(unsigned long)b2.during[1],(unsigned long)b2_lohead_save[0],(unsigned long)b2_lohead_save[1],
+        b2.lo_sum_during==b2.lo_sum_before?"same":"DIFFERENT",(unsigned long)b2.hi_during[0],(unsigned long)b2.hi_during[1],
+        (int)heap_caps_check_integrity_all(false));
+    reply(t);
+    return true;
+}
+static bool ring_rot_command(const char *line) {
+    unsigned rate,k1,k2,kend; char extra;
+    if(sscanf(line,"RINGROT %u %u %u %u %c",&rate,&k1,&k2,&kend,&extra)!=4)return false;
+    if(rate>5 || !(k1<k2 && k2<kend && kend<16384u)){reply("ERR args\n");return true;}
+    const uint32_t *data;unsigned elapsed;
+    if(!spectrum_acquire(256,rate,&data,&elapsed))return true;
+    memset(&rot,0,sizeof(rot));rot.k1=k1;rot.k2=k2;rot.kend=kend;
+    unsigned irq=portSET_INTERRUPT_MASK_FROM_ISR();
+    esp_hw_stack_guard_monitor_stop();
+    b2_call_on_stack(b2_stack+sizeof(b2_stack)/sizeof(b2_stack[0]),rot_run);
+    esp_hw_stack_guard_monitor_start();
+    portCLEAR_INTERRUPT_MASK_FROM_ISR(irq);
+    char t[200];
+    snprintf(t,sizeof(t),"RINGROT %u switch1 %lu->%lu switch2 %lu->%lu end %lu timeout %lu tail_changed %lu lo_sum %s heap_ok %d\n",rate,
+        (unsigned long)rot.sw1_before,(unsigned long)rot.sw1_after,(unsigned long)rot.sw2_before,(unsigned long)rot.sw2_after,
+        (unsigned long)rot.idx_end,(unsigned long)rot.timeout,(unsigned long)rot.tail_changed,
+        rot.lo_sum_before==rot.lo_sum_after?"same":"CHANGED",(int)heap_caps_check_integrity_all(false));
+    reply(t);
+    rot_print("bank1",&rot.s1);rot_print("bank2",&rot.s2);
+    return true;
+}
+#include "c5_iqs.h"
+#endif
 static bool ring_probe_command(const char *line) {
     unsigned rate;
     char extra;
+#if CONFIG_IDF_TARGET_ESP32C5
+    if(ring_half_command(line))return true;
+    if(mem_info_command(line))return true;
+    if(ring_b2_command(line))return true;
+    if(ring_rot_command(line))return true;
+    if(c5iqs_command(line))return true;
+    {int off;char x;
+     if(sscanf(line,"FOFS %d %c",&off,&x)==1){
+        if(off<-2000||off>2000){reply("ERR args\n");return true;}
+        c5_fofs=off;rx_ready=false;prepare_rx();reply("OK\n");return true;}
+     if(!strcmp(line,"FOFS?")){char t[32];snprintf(t,sizeof(t),"FOFS %d\n",c5_fofs);reply(t);return true;}}
+#endif
     if (sscanf(line, "RINGPROBE %u %c", &rate, &extra) != 1) return false;
     if (rate > 6) {
         reply("ERR args\n");

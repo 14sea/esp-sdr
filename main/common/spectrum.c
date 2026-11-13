@@ -18,7 +18,13 @@
 #include <stdio.h>
 #include <string.h>
 
-#define MAX_FFT      2048u
+#if defined(RING_PROBE) && CONFIG_IDF_TARGET_ESP32C5
+/* c5-ring-bank2 experiment: halve the spectrum buffers to free bank-0 SRAM for the
+ * bank-2 ring (static stack and ROM-area save buffer must live in bank 0). */
+#define MAX_FFT 512u     /* 1024 first; 512 frees room for an 8 KiB C5IQS output queue */
+#else
+#define MAX_FFT 2048u
+#endif
 #define HEADER_BYTES 28u
 #if CONFIG_IDF_TARGET_ESP32C2
 /* Quiescent during RF capture; keep heap/stacks in the other SRAM banks. */

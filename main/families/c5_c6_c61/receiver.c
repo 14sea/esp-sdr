@@ -88,6 +88,16 @@ static void reply(const char *s) {
 #include "burst_gain.h"
 #include "burst_limits.h"
 
+#if CONFIG_IDF_TARGET_ESP32C5 && defined(RING_PROBE)
+/* c5-ring-bank2 experiment: FOFS <kHz>, a PLL offset on top of the whole-MHz tune
+ * (the S3 has had FOFS since the IQS stream). Upstream C5 tuned this way before
+ * 7876b65: phy_set_chanfreq(5180|2412) then phy_set_rf_freq_offset(phy_param[49],
+ * mhz, 0). Here the channel is still set at the requested MHz (DC measured there);
+ * only a non-zero FOFS adds the offset call. */
+extern void phy_set_rf_freq_offset(unsigned crystal, unsigned mhz, int offset);
+extern unsigned char phy_param[];
+static int c5_fofs;
+#endif
 static void prepare_rx(void) {
     static unsigned calibrated_mhz;
     if (rx_ready && !rx_recalibration_stale()) return;
@@ -105,6 +115,9 @@ static void prepare_rx(void) {
     }
 #if CONFIG_IDF_TARGET_ESP32C5
     phy_chip_set_chan(frequency_mhz, rx_channel_mode);
+#ifdef RING_PROBE
+    if (c5_fofs) phy_set_rf_freq_offset(phy_param[49], frequency_mhz, c5_fofs);
+#endif
 #else
     phy_chip_set_chan(frequency_mhz, 0);
 #endif
@@ -291,6 +304,9 @@ void app_main(void) {
     wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
 #if CONFIG_IDF_TARGET_ESP32C61 || CONFIG_IDF_TARGET_ESP32C6
     cfg.static_rx_buf_num = 4;
+#endif
+#if CONFIG_IDF_TARGET_ESP32C5 && defined(RING_PROBE)
+    cfg.static_rx_buf_num=2;   /* c5-ring-bank2 experiment: heap must fit the lower half of bank 2 */
 #endif
     ESP_ERROR_CHECK(esp_wifi_init(&cfg));
     ESP_ERROR_CHECK(esp_wifi_set_storage(WIFI_STORAGE_RAM));
