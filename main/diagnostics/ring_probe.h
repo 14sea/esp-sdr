@@ -672,6 +672,100 @@ static bool ble_listen_command(const char *line) {
     reply(t);
     return true;
 }
+/* BLESNAP <ble_ch> <aa_hex> <rate> [n] [timeout_ms] [delay_us]: local experiment
+ * (RESEARCH.md §59.4 step 2, §60). Ring writer on the raw I/Q source (trigger select
+ * 15, no hardware trigger: runs until stopped) while the BLE test-mode receiver
+ * (LE 1M, access address aa) runs; the CPU polls 0x600a1110 and, delay_us after
+ * it reads 1 (access address matched, §59.5), pulses the software trigger: the
+ * writer stops on the spot (§58), so the ring ends at that moment.
+ * Interrupts are masked while polling (timeout_ms <= 500). Receive only.
+ * Reply: "BLESNAP ch aa rate n got wait_us idx_pulse idx_late cfo rssi s134 polls"
+ * then the ring as an unpacked DATA capture in memory order. */
+static bool ble_snap_command(const char *line) {
+    unsigned ch, aa, rate, n = 16384u, timeout_ms = 200, delay_us = 0;
+    char x;
+    int f = sscanf(line, "BLESNAP %u %x %u %u %u %u %c", &ch, &aa, &rate, &n, &timeout_ms, &delay_us, &x);
+    if (f < 3 || f > 6) return false;
+    if (ch > 39 || rate > 5 || n < 256 || n > 16384u || timeout_ms < 1 || timeout_ms > 500 || delay_us > 5000) {
+        reply("ERR args\n");
+        return true;
+    }
+    ble_clock_once();
+    if (REG_READ(0x600a1550) != 0) {
+        reply("ERR ble_busy\n");
+        return true;
+    }
+    const uint32_t *data;
+    unsigned elapsed;
+    if (!spectrum_acquire(256, rate, &data, &elapsed)) return true; /* rate, raw packing, analog setup */
+    uint32_t aa_saved = AA;
+    AA = aa;
+    ble_rx_init(ch, 1);
+    uint32_t ptr = REG_READ(0x600a1834), aa_lo = REG_READ(0x600a151c);
+    if (ptr != (((uint32_t)ble_radio_rx_buffer + 3u) & 0x1ffffu) || aa_lo != (aa << 8)) {
+        AA = aa_saved;
+        reply("ERR ble_init\n");
+        return true;
+    }
+    volatile uint32_t *buf = (volatile uint32_t *)IQ_BUFFER;
+    for (unsigned j = 0; j < 16384u; j++) buf[j] = 0xa5a0055au;
+    const uint32_t cr = 0x600a9004, wr = 0x600a9008, own_reg = SRAM_OWNER_REG;
+    uint32_t owner = REG_READ(own_reg), cfg_saved = REG_READ(wr);
+    REG_WRITE(0x600a110c, 0);
+    REG_WRITE(0x600a1110, 0);
+    REG_WRITE(0x600a1100, 0);
+    REG_WRITE(0x600a1130, 0);
+    unsigned irq = portSET_INTERRUPT_MASK_FROM_ISR();
+    REG_WRITE(cr, 0);
+    REG_WRITE(wr, (cfg_saved & ~0x001e0000u) | (15u << 17));
+    REG_WRITE(own_reg, (owner & ~0xf00u) | 0x10200u);
+    (void)REG_READ(own_reg);
+    uint32_t ctrl = n | BIT(17);
+    REG_WRITE(cr, ctrl | BIT(18));
+    REG_WRITE(cr, ctrl);
+    REG_WRITE(cr, ctrl | BIT(31));
+    ble_rx_start(0, 0);
+    int64_t t0 = esp_timer_get_time(), te = -1;
+    unsigned polls = 0;
+    bool got = false;
+    uint32_t idx_pulse = ~0u, cfo = 0, rssi = 0, s134 = 0;
+    while (esp_timer_get_time() - t0 < (int64_t)timeout_ms * 1000) {
+        polls++;
+        if (REG_READ(0x600a1110) == 1) {
+            if (delay_us) esp_rom_delay_us(delay_us);
+            idx_pulse = REG_READ(wr) & 0x1ffffu;
+            REG_WRITE(cr, ctrl | BIT(31) | BIT(19));
+            REG_WRITE(cr, ctrl | BIT(31));
+            te = esp_timer_get_time() - t0;
+            got = true;
+            cfo = REG_READ(0x600a1548);
+            rssi = REG_READ(0x600a20b0);
+            s134 = REG_READ(0x600a1134);
+            break;
+        }
+    }
+    esp_rom_delay_us(20);
+    uint32_t idx_late = REG_READ(wr) & 0x1ffffu;
+    REG_WRITE(cr, 0);
+    REG_WRITE(wr, cfg_saved);
+    REG_WRITE(own_reg, owner);
+    (void)REG_READ(own_reg);
+    portCLEAR_INTERRUPT_MASK_FROM_ISR(irq);
+    REG_WRITE(0x600a1010, 1);
+    rx_en_flag = 0;
+    REG_WRITE(0x600a110c, 0);
+    REG_WRITE(0x600a1110, 0);
+    REG_WRITE(0x600a1100, 0);
+    REG_WRITE(0x600a1130, 0);
+    AA = aa_saved;
+    char t[200];
+    snprintf(t, sizeof(t), "BLESNAP %u %08x %u %u %d %lld %ld %ld %d %08lx %lu %u\n", ch, aa, rate, n, (int)got,
+             (long long)te, (long)(int32_t)idx_pulse, (long)(int32_t)idx_late, (int)(int8_t)cfo, (unsigned long)rssi,
+             (unsigned long)s134, polls);
+    reply(t);
+    burst_send_capture(n, 0, got ? (uint32_t)te : 0);
+    return true;
+}
 #endif
 static bool ring_probe_command(const char *line) {
     unsigned rate;
@@ -686,6 +780,7 @@ static bool ring_probe_command(const char *line) {
     if(ring_trig_command(line))return true;
     if(ble_trig_command(line))return true;
     if(ble_listen_command(line))return true;
+    if(ble_snap_command(line))return true;
     {int off;char x;
      if(sscanf(line,"FOFS %d %c",&off,&x)==1){
         if(off<-2000||off>2000){reply("ERR args\n");return true;}
