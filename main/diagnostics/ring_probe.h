@@ -606,6 +606,18 @@ static bool ble_listen_command(const char *line) {
         reply(t);
         return true;
     }
+    /* Where does the BLE RX DMA write? The pointer register keeps 17 bits (one
+     * 128 KiB bank). The same offset in bank 1 is IQ_BUFFER and in bank 2 lies in
+     * the c5_ring_bank2 reservation (0x40850000-0x4085f000): both ours, so mark
+     * them and look for writes afterwards. */
+    const uint32_t off = ((uint32_t)ble_radio_rx_buffer) & 0x1ffffu;
+    volatile uint8_t *cand1 = (volatile uint8_t *)(0x40820000u + off), *cand2 = (volatile uint8_t *)(0x40840000u + off);
+    bool cand2_ok = (uint32_t)cand2 >= 0x40850000u && (uint32_t)cand2 + 320u <= 0x4085f000u;
+    bool cand1_ok = (uint32_t)cand1 >= 0x40830000u && (uint32_t)cand1 + 320u <= 0x40840000u;
+    for (unsigned j = 0; j < 320; j++) {
+        if (cand1_ok) cand1[j] = 0xa5;
+        if (cand2_ok) cand2[j] = 0xa5;
+    }
     unsigned events = 0, starts = 0;
     int64_t t0 = esp_timer_get_time();
     char t[200];
@@ -641,6 +653,20 @@ static bool ble_listen_command(const char *line) {
     REG_WRITE(0x600a1130, 0);
     AA = aa_saved;
     rx_analog_restore(analog_saved);
+    {
+        unsigned c0 = 0, c1 = 0, c2 = 0;
+        for (unsigned j = 0; j < 320; j++) {
+            c0 += ble_radio_rx_buffer[j] != 0x55;
+            if (cand1_ok) c1 += cand1[j] != 0xa5;
+            if (cand2_ok) c2 += cand2[j] != 0xa5;
+        }
+        int k = snprintf(t, sizeof(t), "BLEDMA bank0 %u bank1 %d bank2 %d ", c0, cand1_ok ? (int)c1 : -1,
+                         cand2_ok ? (int)c2 : -1);
+        volatile uint8_t *show = c1 ? cand1 : c2 ? cand2 : (volatile uint8_t *)ble_radio_rx_buffer;
+        for (unsigned j = 0; j < 48; j++) k += snprintf(t + k, sizeof(t) - k, "%02x", show[j]);
+        snprintf(t + k, sizeof(t) - k, "\n");
+        reply(t);
+    }
     snprintf(t, sizeof(t), "BLELISTEN %u %08x %u %u %u phy %u cfg %08lx %08lx\n", ch, aa, ms, events, starts, phy,
              (unsigned long)REG_READ(0x600a1510), (unsigned long)REG_READ(0x600a1514));
     reply(t);
