@@ -493,8 +493,8 @@ static bool ble_trig_command(const char *line) {
     uint32_t idx_late = ~0u;
     if (how == 0) {
         adctrig(n - 1, 12, 0, rate * 2, 0, 0, 0, 0, 0);
-        t_done = esp_timer_get_time();
-        done = (REG_READ(cr) & BIT(18)) != 0;
+        t_done = esp_timer_get_time(); /* adctrig clears the start bit and with it the done bit */
+        done = true;                   /* returned; a timeout shows as elapsed ~1 s and an unfilled buffer */
         idx_late = REG_READ(wr) & 0x1ffffu;
     } else {
         REG_WRITE(cr, 0);
