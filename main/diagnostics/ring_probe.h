@@ -330,6 +330,96 @@ static bool trig_probe_command(const char *line) {
     burst_send_capture(n, 0, elapsed);
     return true;
 }
+/* RINGTRIG <field> <rate> <n> [sw_us] [timeout_ms]: local experiment, item (a) of
+ * TODO "ESP-SDR 快照觸發" (RESEARCH.md §58). Ring writer (CTRL bit 17, length n)
+ * with the trigger select 0x600a9008[20:17] = <field>, i.e. adctrig mode 6's
+ * register setup without its trig_tx_frame calls: nothing here transmits.
+ * Question: does the ring stop some fixed number of samples after the trigger,
+ * so that the samples before it survive? With sw_us > 0 the software trigger
+ * (CTRL bit 19) is pulsed sw_us after start instead of waiting for an event
+ * (the control: post-trigger length with a known trigger index).
+ * Poll for done (CTRL bit 18) up to timeout_ms (default 1000, as adctrig), then
+ * watch the write index for 500 us more to see whether the writer stopped.
+ * Interrupts stay enabled, as in adctrig: only bank 1 is handed to RF, and
+ * nothing outside this command touches bank 1 meanwhile.
+ * Reply: "RINGTRIG field rate n sw_us done_us done idx_pulse0 idx_pulse1
+ *         idx_done idx_late moved_late ctrl_done cfg_done filled"
+ * (idx_* = write index 0x600a9008[16:0]; ~0 = not reached), then the ring as an
+ * unpacked DATA capture in memory order; the oldest sample sits at idx_late if
+ * the ring has wrapped. */
+static bool ring_trig_command(const char *line) {
+    unsigned field, rate, n, sw_us = 0, timeout_ms = 1000;
+    char x;
+    int f = sscanf(line, "RINGTRIG %u %u %u %u %u %c", &field, &rate, &n, &sw_us, &timeout_ms, &x);
+    if (f < 3 || f > 5) return false;
+    if (field > 15 || rate > 5 || n < 256 || n > 16384u || sw_us > 100000u || timeout_ms < 1 || timeout_ms > 2000) {
+        reply("ERR args\n");
+        return true;
+    }
+    const uint32_t *data;
+    unsigned elapsed;
+    if (!spectrum_acquire(256, rate, &data, &elapsed)) return true; /* rate, packing, analog setup */
+    volatile uint32_t *buf = (volatile uint32_t *)IQ_BUFFER;
+    for (unsigned j = 0; j < 16384u; j++) buf[j] = 0xa5a0055au;
+    const uint32_t cr = 0x600a9004, wr = 0x600a9008, own_reg = SRAM_OWNER_REG;
+    uint32_t owner = REG_READ(own_reg), cfg_saved = REG_READ(wr);
+    REG_WRITE(cr, 0);
+    REG_WRITE(wr, (cfg_saved & ~0x001e0000u) | (field << 17));
+    REG_WRITE(own_reg, (owner & ~0xf00u) | 0x10200u);
+    (void)REG_READ(own_reg);
+    uint32_t ctrl = n | BIT(17);
+    REG_WRITE(cr, ctrl | BIT(18));
+    REG_WRITE(cr, ctrl);
+    const uint32_t none = ~0u;
+    uint32_t idx_p0 = none, idx_p1 = none, idx_done = none, idx_late = none, ctrl_done = 0, cfg_done = 0;
+    unsigned moved_late = 0;
+    bool done = false;
+    int64_t t0 = esp_timer_get_time(), t_done = -1;
+    REG_WRITE(cr, ctrl | BIT(31));
+    bool pulsed = sw_us == 0;
+    while (esp_timer_get_time() - t0 < (int64_t)timeout_ms * 1000) {
+        if (!pulsed && esp_timer_get_time() - t0 >= sw_us) {
+            idx_p0 = REG_READ(wr) & 0x1ffffu;
+            REG_WRITE(cr, ctrl | BIT(31) | BIT(19));
+            REG_WRITE(cr, ctrl | BIT(31));
+            idx_p1 = REG_READ(wr) & 0x1ffffu;
+            pulsed = true;
+        }
+        uint32_t c = REG_READ(cr);
+        if (c & BIT(18)) {
+            t_done = esp_timer_get_time();
+            cfg_done = REG_READ(wr);
+            ctrl_done = c;
+            idx_done = cfg_done & 0x1ffffu;
+            done = true;
+            break;
+        }
+    }
+    if (done) {
+        uint32_t prev = idx_done;
+        while (esp_timer_get_time() - t_done < 500) {
+            uint32_t i = REG_READ(wr) & 0x1ffffu;
+            if (i != prev) moved_late++;
+            prev = i;
+        }
+        idx_late = prev;
+    } else
+        idx_late = REG_READ(wr) & 0x1ffffu;
+    REG_WRITE(cr, 0);
+    REG_WRITE(wr, cfg_saved);
+    REG_WRITE(own_reg, owner);
+    (void)REG_READ(own_reg);
+    unsigned filled = 0;
+    for (unsigned j = 0; j < n; j++) filled += buf[j] != 0xa5a0055au;
+    char t[200];
+    snprintf(t, sizeof(t), "RINGTRIG %u %u %u %u %ld %d %ld %ld %ld %ld %u %08lx %08lx %u\n", field, rate, n, sw_us,
+             done ? (long)(t_done - t0) : -1L, (int)done, (long)(int32_t)idx_p0, (long)(int32_t)idx_p1,
+             (long)(int32_t)idx_done, (long)(int32_t)idx_late, moved_late, (unsigned long)ctrl_done,
+             (unsigned long)cfg_done, filled);
+    reply(t);
+    burst_send_capture(n, 0, done ? (uint32_t)(t_done - t0) : 0);
+    return true;
+}
 #endif
 static bool ring_probe_command(const char *line) {
     unsigned rate;
@@ -341,6 +431,7 @@ static bool ring_probe_command(const char *line) {
     if(ring_rot_command(line))return true;
     if(c5iqs_command(line))return true;
     if(trig_probe_command(line))return true;
+    if(ring_trig_command(line))return true;
     {int off;char x;
      if(sscanf(line,"FOFS %d %c",&off,&x)==1){
         if(off<-2000||off>2000){reply("ERR args\n");return true;}
