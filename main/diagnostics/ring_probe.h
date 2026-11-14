@@ -472,7 +472,7 @@ static bool ble_trig_command(const char *line) {
     if (!spectrum_acquire(256, rate, &data, &elapsed)) return true; /* rate, packing, analog setup */
     uint32_t aa_saved = AA;
     AA = aa;
-    ble_rx_init(ch, 0);
+    ble_rx_init(ch, 1); /* PHY table entry 0 is all zeros (§59.6) */
     {
         uint32_t ptr = REG_READ(0x600a1834), aa_lo = REG_READ(0x600a151c), wh = REG_READ(0x600a1554);
         /* the pointer register keeps only the low 17 bits (offset in HP SRAM) */
@@ -563,17 +563,20 @@ static bool ble_trig_command(const char *line) {
  * rx_sens_opt_2404(1, MHz)); the next SDR capture recalibrates/retunes.
  * Loop for <ms>: ble_rx_start, poll 0x600a1110 == 1 (as ble_rx_check_status), record
  * the status words and the buffer, clear, restart. Receive only.
- * Reply: "BLEPKT t_us s130 s134 s10c s100 <first 40 bytes of the buffer>" per event
- * (at most 200), then "BLELISTEN ch aa ms events starts". */
+ * phy = index into the library's PHY tables (RADIO_MODE_DEFINE/PACKAGE_CFG_DEFINE);
+ * entry 0 is all zeros, 1-4 are real (radio modes 3-6; 1 is presumably LE 1M).
+ * Reply: "BLEPKT t_us s130 s134 s10c s100 cfo rssi <first 40 bytes of the buffer>" per
+ * event (at most 200; cfo = 0x600a1548 signed byte, rssi = 0x600a20b0, as
+ * ble_rx_a_frame sums them), then "BLELISTEN ch aa ms events starts phy cfg". */
 extern void ble_rx_ptr_set(void);
 extern void phy_bt_track_pll_cap(void);
 extern void rx_sens_opt_2404(unsigned, unsigned);
 static bool ble_listen_command(const char *line) {
-    unsigned ch, aa, ms, vendor = 0;
+    unsigned ch, aa, ms, vendor = 0, phy = 1;
     char x;
-    int f = sscanf(line, "BLELISTEN %u %x %u %u %c", &ch, &aa, &ms, &vendor, &x);
-    if (f != 3 && f != 4) return false;
-    if (ch > 39 || ms < 1 || ms > 60000u || vendor > 1) {
+    int f = sscanf(line, "BLELISTEN %u %x %u %u %u %c", &ch, &aa, &ms, &vendor, &phy, &x);
+    if (f < 3 || f > 5) return false;
+    if (ch > 39 || ms < 1 || ms > 60000u || vendor > 1 || phy > 4) {
         reply("ERR args\n");
         return true;
     }
@@ -593,7 +596,7 @@ static bool ble_listen_command(const char *line) {
     }
     uint32_t aa_saved = AA;
     AA = aa;
-    ble_rx_init(ch, 0);
+    ble_rx_init(ch, phy);
     uint32_t ptr = REG_READ(0x600a1834), aa_lo = REG_READ(0x600a151c);
     if (ptr != (((uint32_t)ble_radio_rx_buffer + 3u) & 0x1ffffu) || aa_lo != (aa << 8)) {
         AA = aa_saved;
@@ -615,15 +618,16 @@ static bool ble_listen_command(const char *line) {
         if (REG_READ(0x600a1110) != 1) break;
         int64_t te = esp_timer_get_time() - t0;
         uint32_t s130 = REG_READ(0x600a1130), s134 = REG_READ(0x600a1134), s10c = REG_READ(0x600a110c),
-                 s100 = REG_READ(0x600a1100);
+                 s100 = REG_READ(0x600a1100), cfo = REG_READ(0x600a1548), rssi = REG_READ(0x600a20b0);
         REG_WRITE(0x600a110c, 0);
         REG_WRITE(0x600a1110, 0);
         REG_WRITE(0x600a1100, 0);
         REG_WRITE(0x600a1130, 0);
         events++;
         if (events <= 200) {
-            int k = snprintf(t, sizeof(t), "BLEPKT %lld %08lx %08lx %08lx %08lx ", (long long)te, (unsigned long)s130,
-                             (unsigned long)s134, (unsigned long)s10c, (unsigned long)s100);
+            int k = snprintf(t, sizeof(t), "BLEPKT %lld %08lx %08lx %08lx %08lx %d %08lx ", (long long)te,
+                             (unsigned long)s130, (unsigned long)s134, (unsigned long)s10c, (unsigned long)s100,
+                             (int)(int8_t)cfo, (unsigned long)rssi);
             for (unsigned j = 0; j < 40; j++) k += snprintf(t + k, sizeof(t) - k, "%02x", ble_radio_rx_buffer[j]);
             snprintf(t + k, sizeof(t) - k, "\n");
             reply(t);
@@ -637,7 +641,8 @@ static bool ble_listen_command(const char *line) {
     REG_WRITE(0x600a1130, 0);
     AA = aa_saved;
     rx_analog_restore(analog_saved);
-    snprintf(t, sizeof(t), "BLELISTEN %u %08x %u %u %u\n", ch, aa, ms, events, starts);
+    snprintf(t, sizeof(t), "BLELISTEN %u %08x %u %u %u phy %u cfg %08lx %08lx\n", ch, aa, ms, events, starts, phy,
+             (unsigned long)REG_READ(0x600a1510), (unsigned long)REG_READ(0x600a1514));
     reply(t);
     return true;
 }
