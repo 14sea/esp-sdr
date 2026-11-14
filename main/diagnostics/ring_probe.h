@@ -276,6 +276,60 @@ static bool ring_rot_command(const char *line) {
     return true;
 }
 #include "c5_iqs.h"
+/* TRIGPROBE <mode> <rate> [n]: local experiment, 2026-11-14 (RESEARCH.md §57.2).
+ * Calls the vendor adctrig(n-1, mode, 0, rate*2, 0,0,0,0,0), i.e. upstream's call
+ * except for the 2nd argument. Upstream uses mode 0, the only mode that pulses the
+ * software trigger; the others start the writer and poll the done bit for up to
+ * 1,000,000 ticks of 0x600ad800 (probably us), presumably waiting for a hardware
+ * event. adctrig restores SRAM ownership itself. Refused: 5 and 6 (they call
+ * trig_tx_frame, i.e. transmit, in the wait loop) and 12 (starts BLE RX). The
+ * registers that some modes change and mode 0 does not rewrite are restored.
+ * Reply: "TRIGPROBE mode rate n elapsed_us ctrl cfg filled first_unfilled tail_ok"
+ * (ctrl = 0x600a9004 and cfg = 0x600a9008 read right after adctrig returns), then
+ * the buffer as an unpacked DATA capture, sentinel words included. */
+static bool trig_probe_command(const char *line) {
+    unsigned mode, rate, n = IQ_WORDS;
+    char x;
+    int f = sscanf(line, "TRIGPROBE %u %u %u %c", &mode, &rate, &n, &x);
+    if (f != 2 && f != 3) return false;
+    if (mode > 15 || mode == 5 || mode == 6 || mode == 12 || rate > 5 || n < 16 || n > IQ_WORDS) {
+        reply("ERR args\n");
+        return true;
+    }
+    prepare_rx();
+    for (unsigned j = 0; j < n; j++) IQ_BUFFER[j] = 0xa5a0055au;
+    for (unsigned j = 0; j < 4; j++) IQ_BUFFER[n + j] = 0x5a5aa5a5u ^ j;
+    unsigned analog_saved[2];
+    rx_analog_apply(analog_saved);
+    uint32_t owner = REG_READ(SRAM_OWNER_REG);
+    uint32_t s4e38 = REG_READ(0x600a4e38), s20b4 = REG_READ(0x600a20b4), s20ac = REG_READ(0x600a20ac),
+             s9c04 = REG_READ(0x600a9c04);
+    int64_t t0 = esp_timer_get_time();
+    adctrig(n - 1, mode, 0, rate * 2, 0, 0, 0, 0, 0);
+    uint32_t elapsed = (uint32_t)(esp_timer_get_time() - t0);
+    uint32_t ctrl = REG_READ(0x600a9004), cfg = REG_READ(0x600a9008);
+    REG_WRITE(0x600a9004, 0);
+    REG_WRITE(0x600a4e38, s4e38);
+    REG_WRITE(0x600a20b4, s20b4);
+    REG_WRITE(0x600a20ac, s20ac);
+    REG_WRITE(0x600a9c04, s9c04);
+    REG_WRITE(SRAM_OWNER_REG, owner);
+    rx_analog_restore(analog_saved);
+    unsigned filled = 0, first = n, tail = 0;
+    for (unsigned j = 0; j < n; j++) {
+        if (IQ_BUFFER[j] != 0xa5a0055au)
+            filled++;
+        else if (first == n)
+            first = j;
+    }
+    for (unsigned j = 0; j < 4; j++) tail += IQ_BUFFER[n + j] == (0x5a5aa5a5u ^ j);
+    char t[160];
+    snprintf(t, sizeof(t), "TRIGPROBE %u %u %u %lu %08lx %08lx %u %u %u\n", mode, rate, n, (unsigned long)elapsed,
+             (unsigned long)ctrl, (unsigned long)cfg, filled, first, tail);
+    reply(t);
+    burst_send_capture(n, 0, elapsed);
+    return true;
+}
 #endif
 static bool ring_probe_command(const char *line) {
     unsigned rate;
@@ -286,6 +340,7 @@ static bool ring_probe_command(const char *line) {
     if(ring_b2_command(line))return true;
     if(ring_rot_command(line))return true;
     if(c5iqs_command(line))return true;
+    if(trig_probe_command(line))return true;
     {int off;char x;
      if(sscanf(line,"FOFS %d %c",&off,&x)==1){
         if(off<-2000||off>2000){reply("ERR args\n");return true;}
