@@ -420,6 +420,116 @@ static bool ring_trig_command(const char *line) {
     burst_send_capture(n, 0, done ? (uint32_t)(t_done - t0) : 0);
     return true;
 }
+/* BLETRIG <how> <ble_ch> <aa_hex> <rate> [n] [timeout_ms]: local experiment, item (b)
+ * of TODO "ESP-SDR 快照觸發" (RESEARCH.md §59). adctrig mode 12 sets the dump up for
+ * the BLE path (0x600a20b4 bit 0, 0x600a20ac[31:29] = 2, 0x600a9c04 bit 21 cleared,
+ * trigger select 9, packing 11/8/21/20) and calls ble_rx_start(), which only starts
+ * the BLE test-mode receiver: access address, whitening and the RX DMA pointer stay
+ * whatever they were. So first ble_rx_init(ble_ch, 0) (libbttestmode: LE 1M,
+ * whitening ble_ch|64, CRC init 0x555555, AA from the global AA, DMA pointer to its
+ * own 320-byte buffer). The frequency is the SDR's (FREQ beforehand), not ble_ch.
+ *   how 0: vendor adctrig(n-1, 12, 0, rate*2, 0...) (finite, starts at the trigger)
+ *   how 1: ring writer with mode 12's register setup (like RINGTRIG), ble_rx_start
+ *          after the writer starts, poll done up to timeout_ms
+ * Receive only. Refused if 0x600a1550 != 0 (ble_rx_init would assert).
+ * Reply: "BLETRIG how ch aa done_us done idx_late ble_status bb110 bb10c bb130 bb134 filled"
+ *        "BLERX <first 48 bytes of the BLE receive buffer, hex>"
+ *        then the dump as an unpacked DATA capture (ring: memory order). */
+extern uint32_t AA;
+extern uint8_t rx_en_flag;
+extern void ble_rx_init(unsigned ch, unsigned phy);
+extern void ble_rx_start(unsigned, unsigned);
+static bool ble_trig_command(const char *line) {
+    unsigned how, ch, aa, rate, n = 16384u, timeout_ms = 1000;
+    char x;
+    int f = sscanf(line, "BLETRIG %u %u %x %u %u %u %c", &how, &ch, &aa, &rate, &n, &timeout_ms, &x);
+    if (f < 4 || f > 6) return false;
+    if (how > 1 || ch > 39 || rate > 5 || n < 256 || n > (how ? 16384u : IQ_WORDS) || timeout_ms < 1 ||
+        timeout_ms > 2000) {
+        reply("ERR args\n");
+        return true;
+    }
+    if (REG_READ(0x600a1550) != 0) {
+        reply("ERR ble_busy\n");
+        return true;
+    }
+    const uint32_t *data;
+    unsigned elapsed;
+    if (!spectrum_acquire(256, rate, &data, &elapsed)) return true; /* rate, packing, analog setup */
+    uint32_t aa_saved = AA;
+    AA = aa;
+    ble_rx_init(ch, 0);
+    volatile uint32_t *buf = (volatile uint32_t *)IQ_BUFFER;
+    for (unsigned j = 0; j < 16384u; j++) buf[j] = 0xa5a0055au;
+    const uint32_t cr = 0x600a9004, wr = 0x600a9008, own_reg = SRAM_OWNER_REG;
+    uint32_t owner = REG_READ(own_reg), cfg_saved = REG_READ(wr), pack_saved = REG_READ(0x600a9018);
+    uint32_t s4e38 = REG_READ(0x600a4e38), s20b4 = REG_READ(0x600a20b4), s20ac = REG_READ(0x600a20ac),
+             s9c04 = REG_READ(0x600a9c04);
+    bool done = false;
+    int64_t t0 = esp_timer_get_time(), t_done = -1;
+    uint32_t idx_late = ~0u;
+    if (how == 0) {
+        adctrig(n - 1, 12, 0, rate * 2, 0, 0, 0, 0, 0);
+        t_done = esp_timer_get_time();
+        done = (REG_READ(cr) & BIT(18)) != 0;
+        idx_late = REG_READ(wr) & 0x1ffffu;
+    } else {
+        REG_WRITE(cr, 0);
+        REG_WRITE(0x600a9018, (pack_saved & ~0x00ffffffu) | (11u << 18) | (8u << 12) | (21u << 6) | 20u | BIT(24));
+        REG_WRITE(0x600a9c04, s9c04 & ~BIT(21));
+        REG_WRITE(0x600a20b4, s20b4 | 1u);
+        REG_WRITE(0x600a20ac, (s20ac & 0x1fffffffu) | (2u << 29));
+        REG_WRITE(wr, (cfg_saved & ~0x001e0000u) | (9u << 17));
+        REG_WRITE(own_reg, (owner & ~0xf00u) | 0x10200u);
+        (void)REG_READ(own_reg);
+        uint32_t ctrl = n | BIT(17);
+        REG_WRITE(cr, ctrl | BIT(18));
+        REG_WRITE(cr, ctrl);
+        t0 = esp_timer_get_time();
+        REG_WRITE(cr, ctrl | BIT(31));
+        ble_rx_start(0, 0);
+        while (esp_timer_get_time() - t0 < (int64_t)timeout_ms * 1000) {
+            if (REG_READ(cr) & BIT(18)) {
+                t_done = esp_timer_get_time();
+                done = true;
+                break;
+            }
+        }
+        idx_late = REG_READ(wr) & 0x1ffffu;
+    }
+    uint32_t bb110 = REG_READ(0x600a1110), bb10c = REG_READ(0x600a110c), bb130 = REG_READ(0x600a1130),
+             bb134 = REG_READ(0x600a1134);
+    REG_WRITE(0x600a1010, 1); /* BLE RX stop, as ble_rx_stop */
+    rx_en_flag = 0;
+    REG_WRITE(cr, 0);
+    REG_WRITE(wr, cfg_saved);
+    REG_WRITE(0x600a9018, pack_saved);
+    REG_WRITE(0x600a4e38, s4e38);
+    REG_WRITE(0x600a20b4, s20b4);
+    REG_WRITE(0x600a20ac, s20ac);
+    REG_WRITE(0x600a9c04, s9c04);
+    REG_WRITE(own_reg, owner);
+    (void)REG_READ(own_reg);
+    REG_WRITE(0x600a1110, 0);
+    REG_WRITE(0x600a110c, 0);
+    REG_WRITE(0x600a1100, 0);
+    REG_WRITE(0x600a1130, 0);
+    AA = aa_saved;
+    unsigned filled = 0;
+    for (unsigned j = 0; j < n; j++) filled += buf[j] != 0xa5a0055au;
+    char t[200];
+    snprintf(t, sizeof(t), "BLETRIG %u %u %08x %ld %d %ld %08lx %08lx %08lx %08lx %u\n", how, ch, aa,
+             done ? (long)(t_done - t0) : -1L, (int)done, (long)(int32_t)idx_late, (unsigned long)bb110,
+             (unsigned long)bb10c, (unsigned long)bb130, (unsigned long)bb134, filled);
+    reply(t);
+    const uint8_t *rx = (const uint8_t *)(REG_READ(0x600a1834) - 3u);
+    int k = snprintf(t, sizeof(t), "BLERX ");
+    for (unsigned j = 0; j < 48; j++) k += snprintf(t + k, sizeof(t) - k, "%02x", rx[j]);
+    snprintf(t + k, sizeof(t) - k, "\n");
+    reply(t);
+    burst_send_capture(n, 0, done ? (uint32_t)(t_done - t0) : 0);
+    return true;
+}
 #endif
 static bool ring_probe_command(const char *line) {
     unsigned rate;
@@ -432,6 +542,7 @@ static bool ring_probe_command(const char *line) {
     if(c5iqs_command(line))return true;
     if(trig_probe_command(line))return true;
     if(ring_trig_command(line))return true;
+    if(ble_trig_command(line))return true;
     {int off;char x;
      if(sscanf(line,"FOFS %d %c",&off,&x)==1){
         if(off<-2000||off>2000){reply("ERR args\n");return true;}
