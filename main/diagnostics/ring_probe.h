@@ -441,6 +441,17 @@ extern uint8_t ble_radio_rx_buffer[];
 #include "esp_private/esp_modem_clock.h"
 extern void ble_rx_init(unsigned ch, unsigned phy);
 extern void ble_rx_start(unsigned, unsigned);
+/* ESP-SDR never starts the BT controller, so the BLE baseband had no clock
+ * (first BLETRIG run, 2026-11-14: all its registers read 0, the DMA pointer too).
+ * Enable it once the way esp_bt_controller_init does (bt.c). */
+static void ble_clock_once(void) {
+    static bool bt_clock_on;
+    if (!bt_clock_on) {
+        modem_clock_module_enable(PERIPH_BT_MODULE);
+        modem_clock_module_mac_reset(PERIPH_BT_MODULE);
+        bt_clock_on = true;
+    }
+}
 static bool ble_trig_command(const char *line) {
     unsigned how, ch, aa, rate, n = 16384u, timeout_ms = 1000;
     char x;
@@ -455,15 +466,7 @@ static bool ble_trig_command(const char *line) {
         reply("ERR ble_busy\n");
         return true;
     }
-    /* ESP-SDR never starts the BT controller, so the BLE baseband had no clock
-     * (first run, 2026-11-14: all its registers read 0, the DMA pointer too).
-     * Enable it once the way esp_bt_controller_init does (bt.c). */
-    static bool bt_clock_on;
-    if (!bt_clock_on) {
-        modem_clock_module_enable(PERIPH_BT_MODULE);
-        modem_clock_module_mac_reset(PERIPH_BT_MODULE);
-        bt_clock_on = true;
-    }
+    ble_clock_once();
     const uint32_t *data;
     unsigned elapsed;
     if (!spectrum_acquire(256, rate, &data, &elapsed)) return true; /* rate, packing, analog setup */
@@ -553,6 +556,91 @@ static bool ble_trig_command(const char *line) {
     burst_send_capture(n, 0, done ? (uint32_t)(t_done - t0) : 0);
     return true;
 }
+/* BLELISTEN <ble_ch> <aa_hex> <ms> [vendor]: local experiment (RESEARCH.md §59.4 step 1).
+ * BLE test-mode receiver only, no dump: can the BLE baseband decode packets at all
+ * while ESP-SDR has tuned the radio (FREQ beforehand)? vendor=1 first runs the
+ * test-mode ble_rx() preamble (phy_chip_set_chan(14,0), phy_bt_track_pll_cap,
+ * rx_sens_opt_2404(1, MHz)); the next SDR capture recalibrates/retunes.
+ * Loop for <ms>: ble_rx_start, poll 0x600a1110 == 1 (as ble_rx_check_status), record
+ * the status words and the buffer, clear, restart. Receive only.
+ * Reply: "BLEPKT t_us s130 s134 s10c s100 <first 40 bytes of the buffer>" per event
+ * (at most 200), then "BLELISTEN ch aa ms events starts". */
+extern void ble_rx_ptr_set(void);
+extern void phy_bt_track_pll_cap(void);
+extern void rx_sens_opt_2404(unsigned, unsigned);
+static bool ble_listen_command(const char *line) {
+    unsigned ch, aa, ms, vendor = 0;
+    char x;
+    int f = sscanf(line, "BLELISTEN %u %x %u %u %c", &ch, &aa, &ms, &vendor, &x);
+    if (f != 3 && f != 4) return false;
+    if (ch > 39 || ms < 1 || ms > 60000u || vendor > 1) {
+        reply("ERR args\n");
+        return true;
+    }
+    ble_clock_once();
+    if (REG_READ(0x600a1550) != 0) {
+        reply("ERR ble_busy\n");
+        return true;
+    }
+    prepare_rx();
+    unsigned analog_saved[2];
+    rx_analog_apply(analog_saved);
+    if (vendor) {
+        phy_chip_set_chan(14, 0);
+        phy_bt_track_pll_cap();
+        rx_sens_opt_2404(1, frequency_mhz);
+        rx_ready = false;
+    }
+    uint32_t aa_saved = AA;
+    AA = aa;
+    ble_rx_init(ch, 0);
+    uint32_t ptr = REG_READ(0x600a1834), aa_lo = REG_READ(0x600a151c);
+    if (ptr != (((uint32_t)ble_radio_rx_buffer + 3u) & 0x1ffffu) || aa_lo != (aa << 8)) {
+        AA = aa_saved;
+        rx_analog_restore(analog_saved);
+        char t[100];
+        snprintf(t, sizeof(t), "ERR ble_init ptr %08lx aa %08lx\n", (unsigned long)ptr, (unsigned long)aa_lo);
+        reply(t);
+        return true;
+    }
+    unsigned events = 0, starts = 0;
+    int64_t t0 = esp_timer_get_time();
+    char t[200];
+    while (esp_timer_get_time() - t0 < (int64_t)ms * 1000) {
+        memset(ble_radio_rx_buffer, 0x55, 320);
+        ble_rx_ptr_set();
+        ble_rx_start(0, 0);
+        starts++;
+        while (REG_READ(0x600a1110) != 1 && esp_timer_get_time() - t0 < (int64_t)ms * 1000) {}
+        if (REG_READ(0x600a1110) != 1) break;
+        int64_t te = esp_timer_get_time() - t0;
+        uint32_t s130 = REG_READ(0x600a1130), s134 = REG_READ(0x600a1134), s10c = REG_READ(0x600a110c),
+                 s100 = REG_READ(0x600a1100);
+        REG_WRITE(0x600a110c, 0);
+        REG_WRITE(0x600a1110, 0);
+        REG_WRITE(0x600a1100, 0);
+        REG_WRITE(0x600a1130, 0);
+        events++;
+        if (events <= 200) {
+            int k = snprintf(t, sizeof(t), "BLEPKT %lld %08lx %08lx %08lx %08lx ", (long long)te, (unsigned long)s130,
+                             (unsigned long)s134, (unsigned long)s10c, (unsigned long)s100);
+            for (unsigned j = 0; j < 40; j++) k += snprintf(t + k, sizeof(t) - k, "%02x", ble_radio_rx_buffer[j]);
+            snprintf(t + k, sizeof(t) - k, "\n");
+            reply(t);
+        }
+    }
+    REG_WRITE(0x600a1010, 1);
+    rx_en_flag = 0;
+    REG_WRITE(0x600a110c, 0);
+    REG_WRITE(0x600a1110, 0);
+    REG_WRITE(0x600a1100, 0);
+    REG_WRITE(0x600a1130, 0);
+    AA = aa_saved;
+    rx_analog_restore(analog_saved);
+    snprintf(t, sizeof(t), "BLELISTEN %u %08x %u %u %u\n", ch, aa, ms, events, starts);
+    reply(t);
+    return true;
+}
 #endif
 static bool ring_probe_command(const char *line) {
     unsigned rate;
@@ -566,6 +654,7 @@ static bool ring_probe_command(const char *line) {
     if(trig_probe_command(line))return true;
     if(ring_trig_command(line))return true;
     if(ble_trig_command(line))return true;
+    if(ble_listen_command(line))return true;
     {int off;char x;
      if(sscanf(line,"FOFS %d %c",&off,&x)==1){
         if(off<-2000||off>2000){reply("ERR args\n");return true;}
