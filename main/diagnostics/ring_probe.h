@@ -437,6 +437,8 @@ static bool ring_trig_command(const char *line) {
  *        then the dump as an unpacked DATA capture (ring: memory order). */
 extern uint32_t AA;
 extern uint8_t rx_en_flag;
+extern uint8_t ble_radio_rx_buffer[];
+#include "esp_private/esp_modem_clock.h"
 extern void ble_rx_init(unsigned ch, unsigned phy);
 extern void ble_rx_start(unsigned, unsigned);
 static bool ble_trig_command(const char *line) {
@@ -453,12 +455,32 @@ static bool ble_trig_command(const char *line) {
         reply("ERR ble_busy\n");
         return true;
     }
+    /* ESP-SDR never starts the BT controller, so the BLE baseband had no clock
+     * (first run, 2026-11-14: all its registers read 0, the DMA pointer too).
+     * Enable it once the way esp_bt_controller_init does (bt.c). */
+    static bool bt_clock_on;
+    if (!bt_clock_on) {
+        modem_clock_module_enable(PERIPH_BT_MODULE);
+        modem_clock_module_mac_reset(PERIPH_BT_MODULE);
+        bt_clock_on = true;
+    }
     const uint32_t *data;
     unsigned elapsed;
     if (!spectrum_acquire(256, rate, &data, &elapsed)) return true; /* rate, packing, analog setup */
     uint32_t aa_saved = AA;
     AA = aa;
     ble_rx_init(ch, 0);
+    {
+        uint32_t ptr = REG_READ(0x600a1834), aa_lo = REG_READ(0x600a151c), wh = REG_READ(0x600a1554);
+        if (ptr != (uint32_t)ble_radio_rx_buffer + 3u || aa_lo != (aa << 8)) {
+            AA = aa_saved;
+            char t[120];
+            snprintf(t, sizeof(t), "ERR ble_init ptr %08lx aa %08lx wh %08lx\n", (unsigned long)ptr,
+                     (unsigned long)aa_lo, (unsigned long)wh);
+            reply(t);
+            return true;
+        }
+    }
     volatile uint32_t *buf = (volatile uint32_t *)IQ_BUFFER;
     for (unsigned j = 0; j < 16384u; j++) buf[j] = 0xa5a0055au;
     const uint32_t cr = 0x600a9004, wr = 0x600a9008, own_reg = SRAM_OWNER_REG;
@@ -522,7 +544,7 @@ static bool ble_trig_command(const char *line) {
              done ? (long)(t_done - t0) : -1L, (int)done, (long)(int32_t)idx_late, (unsigned long)bb110,
              (unsigned long)bb10c, (unsigned long)bb130, (unsigned long)bb134, filled);
     reply(t);
-    const uint8_t *rx = (const uint8_t *)(REG_READ(0x600a1834) - 3u);
+    const uint8_t *rx = ble_radio_rx_buffer; /* never via the register: it read 0 once */
     int k = snprintf(t, sizeof(t), "BLERX ");
     for (unsigned j = 0; j < 48; j++) k += snprintf(t + k, sizeof(t) - k, "%02x", rx[j]);
     snprintf(t + k, sizeof(t) - k, "\n");
