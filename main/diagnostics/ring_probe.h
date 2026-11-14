@@ -820,7 +820,19 @@ static bool ring_probe_command(const char *line) {
     if(ble_poke_command(line))return true;
     {unsigned v;char x;
      if(sscanf(line,"DIRECT %u %c",&v,&x)==1&&v<2){c5_direct_capture=v;reply("OK\n");return true;}
-     if(!strcmp(line,"DIRECT?")){reply(c5_direct_capture?"DIRECT 1\n":"DIRECT 0\n");return true;}}
+     if(!strcmp(line,"DIRECT?")){reply(c5_direct_capture?"DIRECT 1\n":"DIRECT 0\n");return true;}
+     /* DIRECTPROBE <rate> [n]: one DIRECT capture with the write index timed (µs from
+      * the start bit): start trig first_move idx_full done first_idx idx_end polls */
+     unsigned rate,n=IQ_WORDS;int f=sscanf(line,"DIRECTPROBE %u %u %c",&rate,&n,&x);
+     if(f==1||f==2){
+        if(rate>5||n<16||n>IQ_WORDS){reply("ERR args\n");return true;}
+        bool was=c5_direct_capture;c5_direct_capture=true;direct_probe=true;
+        const uint32_t *data;unsigned el;bool ok=spectrum_acquire(n,rate,&data,&el);
+        direct_probe=false;c5_direct_capture=was;
+        char t[200];snprintf(t,sizeof(t),"DIRECTPROBE %u %u ok %d elapsed %u start %lu trig %lu move %ld full %ld done %lu idx %lu %lu polls %lu\n",
+            rate,n,(int)ok,el,(unsigned long)dp.start,(unsigned long)dp.trig,(long)(int32_t)dp.move,(long)(int32_t)dp.full,
+            (unsigned long)dp.done,(unsigned long)dp.first_idx,(unsigned long)dp.idx_end,(unsigned long)dp.polls);
+        reply(t);return true;}}
     {int off;char x;
      if(sscanf(line,"FOFS %d %c",&off,&x)==1){
         if(off<-2000||off>2000){reply("ERR args\n");return true;}

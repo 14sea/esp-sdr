@@ -15,7 +15,10 @@ extern void adctrig(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, 
  * 0 in ESP-SDR, so the tone, gain-forcing and loop-delay branches are left out.
  * adctrig's own wait is up to 1,000,000 ticks of 0x600ad800; here 50 ms. */
 static bool c5_direct_capture;
+static bool direct_probe;   /* DIRECTPROBE: time the write index (§63) */
+static struct { uint32_t start, trig, move, full, done, first_idx, idx_end, polls; } dp;
 #include "esp_timer.h"
+#include "esp_cpu.h"
 static bool direct_capture(unsigned n, unsigned divider) {
     const uint32_t cr = 0x600a9004, cfg = 0x600a9008, pack = 0x600a9018;
     /* 0x30: rate field 0x600a9008[23:21] = (divider*2) >> 1 (0 if divider*2 <= 1) */
@@ -43,13 +46,32 @@ static bool direct_capture(unsigned n, unsigned divider) {
     REG_WRITE(0x600a20b4, REG_READ(0x600a20b4) & ~1u);
     REG_WRITE(cfg, REG_READ(cfg) | 0x001e0000u);
     /* .L149: start; mode 0 (.L150/.L151): pulse the software trigger, bit 19 */
+    uint32_t c0 = esp_cpu_get_cycle_count();
     REG_WRITE(cr, REG_READ(cr) | BIT(31));
+    uint32_t c_start = esp_cpu_get_cycle_count();
     REG_WRITE(cr, REG_READ(cr) | BIT(19));
     REG_WRITE(cr, REG_READ(cr) & ~BIT(19));
-    /* .L159: wait for done, bit 18 */
+    uint32_t c_trig = esp_cpu_get_cycle_count();
+    /* .L159: wait for done, bit 18; DIRECTPROBE also times the write index */
     int64_t t0 = esp_timer_get_time();
     bool done;
-    while (!(done = (REG_READ(cr) & BIT(18)) != 0) && esp_timer_get_time() - t0 < 50000) {}
+    uint32_t first_idx = REG_READ(cfg) & 0x1ffffu, c_move = 0, c_full = 0, polls = 0;
+    while (!(done = (REG_READ(cr) & BIT(18)) != 0) && esp_timer_get_time() - t0 < 50000) {
+        if (direct_probe) {
+            uint32_t i = REG_READ(cfg) & 0x1ffffu;
+            polls++;
+            if (!c_move && i != first_idx) c_move = esp_cpu_get_cycle_count();
+            if (!c_full && i >= n - 1) c_full = esp_cpu_get_cycle_count();
+        }
+    }
+    uint32_t c_done = esp_cpu_get_cycle_count();
+    if (direct_probe) {
+        const uint32_t mhz = CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ;
+        dp.start = (c_start - c0) / mhz; dp.trig = (c_trig - c0) / mhz;
+        dp.move = c_move ? (c_move - c0) / mhz : ~0u; dp.full = c_full ? (c_full - c0) / mhz : ~0u;
+        dp.done = (c_done - c0) / mhz; dp.first_idx = first_idx; dp.polls = polls;
+        dp.idx_end = REG_READ(cfg) & 0x1ffffu;
+    }
     /* .L158: stop, hand the bank back ([11:8] = 0, bit 16 = 0); no phy_printf */
     REG_WRITE(cr, REG_READ(cr) & ~BIT(31));
     REG_WRITE(SRAM_OWNER_REG, REG_READ(SRAM_OWNER_REG) & 0xfffff0ffu);
