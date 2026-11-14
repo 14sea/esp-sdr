@@ -820,6 +820,7 @@ static bool ring_probe_command(const char *line) {
     if(ble_poke_command(line))return true;
     {unsigned v;char x;
      if(sscanf(line,"DIRECT %u %c",&v,&x)==1&&v<2){c5_direct_capture=v;reply("OK\n");return true;}
+     if(!strcmp(line,"BTCLK")){ble_clock_once();reply("OK\n");return true;}   /* §63: does the BT clock remove adctrig's stall? */
      if(!strcmp(line,"DIRECT?")){reply(c5_direct_capture?"DIRECT 1\n":"DIRECT 0\n");return true;}
      /* DIRECTPROBE <rate> [n]: one DIRECT capture with the write index timed (µs from
       * the start bit): start trig first_move idx_full done first_idx idx_end polls */
@@ -832,6 +833,8 @@ static bool ring_probe_command(const char *line) {
         char t[200];snprintf(t,sizeof(t),"DIRECTPROBE %u %u ok %d elapsed %u start %lu trig %lu move %ld full %ld done %lu idx %lu %lu polls %lu\n",
             rate,n,(int)ok,el,(unsigned long)dp.start,(unsigned long)dp.trig,(long)(int32_t)dp.move,(long)(int32_t)dp.full,
             (unsigned long)dp.done,(unsigned long)dp.first_idx,(unsigned long)dp.idx_end,(unsigned long)dp.polls);
+        reply(t);
+        {int k=snprintf(t,sizeof(t),"DIRECTSTEPS");for(unsigned j=0;j<10;j++)k+=snprintf(t+k,sizeof(t)-k," %lu",(unsigned long)dp.step[j]);snprintf(t+k,sizeof(t)-k,"\n");}
         reply(t);return true;}}
     {int off;char x;
      if(sscanf(line,"FOFS %d %c",&off,&x)==1){
