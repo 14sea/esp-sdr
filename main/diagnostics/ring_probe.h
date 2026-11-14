@@ -818,6 +818,9 @@ static bool ring_probe_command(const char *line) {
     if(ble_listen_command(line))return true;
     if(ble_snap_command(line))return true;
     if(ble_poke_command(line))return true;
+    {unsigned v;char x;
+     if(sscanf(line,"DIRECT %u %c",&v,&x)==1&&v<2){c5_direct_capture=v;reply("OK\n");return true;}
+     if(!strcmp(line,"DIRECT?")){reply(c5_direct_capture?"DIRECT 1\n":"DIRECT 0\n");return true;}}
     {int off;char x;
      if(sscanf(line,"FOFS %d %c",&off,&x)==1){
         if(off<-2000||off>2000){reply("ERR args\n");return true;}
