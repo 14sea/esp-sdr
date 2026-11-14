@@ -359,6 +359,8 @@ static bool ring_trig_command(const char *line) {
     const uint32_t *data;
     unsigned elapsed;
     if (!spectrum_acquire(256, rate, &data, &elapsed)) return true; /* rate, packing, analog setup */
+    unsigned analog_saved[2];
+    rx_analog_apply(analog_saved);
     volatile uint32_t *buf = (volatile uint32_t *)IQ_BUFFER;
     for (unsigned j = 0; j < 16384u; j++) buf[j] = 0xa5a0055au;
     const uint32_t cr = 0x600a9004, wr = 0x600a9008, own_reg = SRAM_OWNER_REG;
@@ -409,6 +411,7 @@ static bool ring_trig_command(const char *line) {
     REG_WRITE(wr, cfg_saved);
     REG_WRITE(own_reg, owner);
     (void)REG_READ(own_reg);
+    rx_analog_restore(analog_saved);
     unsigned filled = 0;
     for (unsigned j = 0; j < n; j++) filled += buf[j] != 0xa5a0055au;
     char t[200];
@@ -502,6 +505,8 @@ static bool ble_trig_command(const char *line) {
     const uint32_t *data;
     unsigned elapsed;
     if (!spectrum_acquire(256, rate, &data, &elapsed)) return true; /* rate, packing, analog setup */
+    unsigned analog_saved[2];
+    rx_analog_apply(analog_saved);
     uint32_t aa_saved = AA;
     AA = aa;
     ble_rx_init(ch, 1); /* PHY table entry 0 is all zeros (§59.6) */
@@ -511,6 +516,7 @@ static bool ble_trig_command(const char *line) {
         /* the pointer register keeps only the low 17 bits (offset in HP SRAM) */
         if (ptr != (((uint32_t)ble_radio_rx_buffer + 3u) & 0x1ffffu) || aa_lo != (aa << 8)) {
             AA = aa_saved;
+            rx_analog_restore(analog_saved);
             char t[120];
             snprintf(t, sizeof(t), "ERR ble_init ptr %08lx aa %08lx wh %08lx\n", (unsigned long)ptr,
                      (unsigned long)aa_lo, (unsigned long)wh);
@@ -518,6 +524,10 @@ static bool ble_trig_command(const char *line) {
             return true;
         }
     }
+    /* BLE setup may rewrite analog state. Keep the original backup while
+     * reapplying the requested filter for the actual capture. */
+    unsigned analog_after_ble[2];
+    rx_analog_apply(analog_after_ble);
     volatile uint32_t *buf = (volatile uint32_t *)IQ_BUFFER;
     for (unsigned j = 0; j < 16384u; j++) buf[j] = 0xa5a0055au;
     const uint32_t cr = 0x600a9004, wr = 0x600a9008, own_reg = SRAM_OWNER_REG;
@@ -574,6 +584,7 @@ static bool ble_trig_command(const char *line) {
     REG_WRITE(0x600a1100, 0);
     REG_WRITE(0x600a1130, 0);
     AA = aa_saved;
+    rx_analog_restore(analog_saved);
     unsigned filled = 0;
     for (unsigned j = 0; j < n; j++) filled += buf[j] != 0xa5a0055au;
     char t[200];
@@ -733,6 +744,8 @@ static bool ble_snap_command(const char *line) {
     const uint32_t *data;
     unsigned elapsed;
     if (!spectrum_acquire(256, rate, &data, &elapsed)) return true; /* rate, raw packing, analog setup */
+    unsigned analog_saved[2];
+    rx_analog_apply(analog_saved);
     uint32_t aa_saved = AA;
     AA = aa;
     ble_rx_init(ch, 1);
@@ -740,9 +753,12 @@ static bool ble_snap_command(const char *line) {
     uint32_t ptr = REG_READ(0x600a1834), aa_lo = REG_READ(0x600a151c);
     if (ptr != (((uint32_t)ble_radio_rx_buffer + 3u) & 0x1ffffu) || aa_lo != (aa << 8)) {
         AA = aa_saved;
+        rx_analog_restore(analog_saved);
         reply("ERR ble_init\n");
         return true;
     }
+    unsigned analog_after_ble[2];
+    rx_analog_apply(analog_after_ble);
     volatile uint32_t *buf = (volatile uint32_t *)IQ_BUFFER;
     for (unsigned j = 0; j < 16384u; j++) buf[j] = 0xa5a0055au;
     const uint32_t cr = 0x600a9004, wr = 0x600a9008, own_reg = SRAM_OWNER_REG;
@@ -794,6 +810,7 @@ static bool ble_snap_command(const char *line) {
     REG_WRITE(0x600a1100, 0);
     REG_WRITE(0x600a1130, 0);
     AA = aa_saved;
+    rx_analog_restore(analog_saved);
     char t[200];
     snprintf(t, sizeof(t), "BLESNAP %u %08x %u %u %d %lld %ld %ld %d %08lx %lu %u\n", ch, aa, rate, n, (int)got,
              (long long)te, (long)(int32_t)idx_pulse, (long)(int32_t)idx_late, (int)(int8_t)cfo, (unsigned long)rssi,
