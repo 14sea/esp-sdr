@@ -452,6 +452,32 @@ static void ble_clock_once(void) {
         bt_clock_on = true;
     }
 }
+/* BLEPOKE <addr_hex> <val_hex> | BLEPOKE CLEAR: up to 4 register overrides inside the
+ * BLE baseband block (0x600a1000-0x600a1fff only), applied right after ble_rx_init
+ * in BLELISTEN and BLESNAP. For finding the whitening switch (§60.3). */
+static uint32_t ble_poke_addr[4], ble_poke_val[4];
+static unsigned ble_pokes;
+static void ble_apply_pokes(void) {
+    for (unsigned j = 0; j < ble_pokes; j++) REG_WRITE(ble_poke_addr[j], ble_poke_val[j]);
+}
+static bool ble_poke_command(const char *line) {
+    unsigned a, v;
+    char x;
+    if (!strcmp(line, "BLEPOKE CLEAR")) {
+        ble_pokes = 0;
+        reply("OK\n");
+        return true;
+    }
+    if (sscanf(line, "BLEPOKE %x %x %c", &a, &v, &x) != 2) return false;
+    if (a < 0x600a1000u || a > 0x600a1ffcu || (a & 3) || ble_pokes >= 4) {
+        reply("ERR args\n");
+        return true;
+    }
+    ble_poke_addr[ble_pokes] = a;
+    ble_poke_val[ble_pokes++] = v;
+    reply("OK\n");
+    return true;
+}
 static bool ble_trig_command(const char *line) {
     unsigned how, ch, aa, rate, n = 16384u, timeout_ms = 1000;
     char x;
@@ -597,6 +623,7 @@ static bool ble_listen_command(const char *line) {
     uint32_t aa_saved = AA;
     AA = aa;
     ble_rx_init(ch, phy);
+    ble_apply_pokes();
     uint32_t ptr = REG_READ(0x600a1834), aa_lo = REG_READ(0x600a151c);
     if (ptr != (((uint32_t)ble_radio_rx_buffer + 3u) & 0x1ffffu) || aa_lo != (aa << 8)) {
         AA = aa_saved;
@@ -618,7 +645,7 @@ static bool ble_listen_command(const char *line) {
         if (cand1_ok) cand1[j] = 0xa5;
         if (cand2_ok) cand2[j] = 0xa5;
     }
-    unsigned events = 0, starts = 0;
+    unsigned events = 0, starts = 0, ok_events = 0;
     int64_t t0 = esp_timer_get_time();
     char t[200];
     while (esp_timer_get_time() - t0 < (int64_t)ms * 1000) {
@@ -636,6 +663,7 @@ static bool ble_listen_command(const char *line) {
         REG_WRITE(0x600a1100, 0);
         REG_WRITE(0x600a1130, 0);
         events++;
+        if (s130 && !s134) ok_events++;
         if (events <= 200) {
             int k = snprintf(t, sizeof(t), "BLEPKT %lld %08lx %08lx %08lx %08lx %d %08lx ", (long long)te,
                              (unsigned long)s130, (unsigned long)s134, (unsigned long)s10c, (unsigned long)s100,
@@ -667,8 +695,8 @@ static bool ble_listen_command(const char *line) {
         snprintf(t + k, sizeof(t) - k, "\n");
         reply(t);
     }
-    snprintf(t, sizeof(t), "BLELISTEN %u %08x %u %u %u phy %u cfg %08lx %08lx\n", ch, aa, ms, events, starts, phy,
-             (unsigned long)REG_READ(0x600a1510), (unsigned long)REG_READ(0x600a1514));
+    snprintf(t, sizeof(t), "BLELISTEN %u %08x %u %u %u phy %u cfg %08lx %08lx ok %u\n", ch, aa, ms, events, starts, phy,
+             (unsigned long)REG_READ(0x600a1510), (unsigned long)REG_READ(0x600a1514), ok_events);
     reply(t);
     return true;
 }
@@ -701,6 +729,7 @@ static bool ble_snap_command(const char *line) {
     uint32_t aa_saved = AA;
     AA = aa;
     ble_rx_init(ch, 1);
+    ble_apply_pokes();
     uint32_t ptr = REG_READ(0x600a1834), aa_lo = REG_READ(0x600a151c);
     if (ptr != (((uint32_t)ble_radio_rx_buffer + 3u) & 0x1ffffu) || aa_lo != (aa << 8)) {
         AA = aa_saved;
@@ -781,6 +810,7 @@ static bool ring_probe_command(const char *line) {
     if(ble_trig_command(line))return true;
     if(ble_listen_command(line))return true;
     if(ble_snap_command(line))return true;
+    if(ble_poke_command(line))return true;
     {int off;char x;
      if(sscanf(line,"FOFS %d %c",&off,&x)==1){
         if(off<-2000||off>2000){reply("ERR args\n");return true;}
