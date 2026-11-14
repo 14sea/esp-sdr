@@ -189,6 +189,10 @@ static bool c5iqs_command(const char *line) {
     if(shift>31u){reply("ERR args\n");return true;}
     const uint32_t *data;unsigned elapsed;
     if(!spectrum_acquire(256,rate,&data,&elapsed))return true;   /* sets the dump engine's rate */
+    /* The warm-up snapshot restores its analog filter; hold the requested
+     * setting for the whole stream, then restore the calibrated values. */
+    unsigned analog_saved[2];
+    rx_analog_apply(analog_saved);
     memset(&c5q,0,sizeof(c5q));c5q.ms=ms;c5q.dec=dec;c5q.bits=bits;c5q.shift=shift;
     unsigned fs[6]={80000000u,40000000u,20000000u,10000000u,8000000u,4000000u};
     char t[160];
@@ -199,6 +203,7 @@ static bool c5iqs_command(const char *line) {
     b2_call_on_stack(b2_stack+sizeof(b2_stack)/sizeof(b2_stack[0]),c5iqs_run);
     esp_hw_stack_guard_monitor_start();
     portCLEAR_INTERRUPT_MASK_FROM_ISR(irq);
+    rx_analog_restore(analog_saved);
     uint8_t junk;while(usb_serial_jtag_ll_rxfifo_data_available())usb_serial_jtag_ll_read_rxfifo(&junk,1);
     snprintf(t,sizeof(t),"IQSEND %lu 0 %lu %llu %llu %lu 0 %lu %lu 0 0 %lu\n",(unsigned long)c5q.status,(unsigned long)c5q.units,
         (unsigned long long)c5q.pairs,(unsigned long long)(c5q.elapsed_cycles/CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ),
