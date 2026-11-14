@@ -457,7 +457,13 @@ static void ble_clock_once(void) {
  * in BLELISTEN and BLESNAP. For finding the whitening switch (§60.3). */
 static uint32_t ble_poke_addr[4], ble_poke_val[4];
 static unsigned ble_pokes;
+/* The test-mode library leaves 0x600a1518 = 0x000300ff: DTM packets are not
+ * whitened, so the baseband read the raw length byte, received to that (wrong)
+ * end and failed CRC (§60.3). The controller's default (ble_hal_esp.c.o,
+ * ble_radio_default_pkt_cfg) is 0x020300ff: bit 25 turns de-whitening on (§61.2). */
+#define BLE_PKT_CFG2_WHITEN 0x020300ffu
 static void ble_apply_pokes(void) {
+    REG_WRITE(0x600a1518, BLE_PKT_CFG2_WHITEN);
     for (unsigned j = 0; j < ble_pokes; j++) REG_WRITE(ble_poke_addr[j], ble_poke_val[j]);
 }
 static bool ble_poke_command(const char *line) {
@@ -499,6 +505,7 @@ static bool ble_trig_command(const char *line) {
     uint32_t aa_saved = AA;
     AA = aa;
     ble_rx_init(ch, 1); /* PHY table entry 0 is all zeros (§59.6) */
+    ble_apply_pokes();
     {
         uint32_t ptr = REG_READ(0x600a1834), aa_lo = REG_READ(0x600a151c), wh = REG_READ(0x600a1554);
         /* the pointer register keeps only the low 17 bits (offset in HP SRAM) */
