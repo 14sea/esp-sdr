@@ -472,7 +472,8 @@ static bool ble_trig_command(const char *line) {
     ble_rx_init(ch, 0);
     {
         uint32_t ptr = REG_READ(0x600a1834), aa_lo = REG_READ(0x600a151c), wh = REG_READ(0x600a1554);
-        if (ptr != (uint32_t)ble_radio_rx_buffer + 3u || aa_lo != (aa << 8)) {
+        /* the pointer register keeps only the low 17 bits (offset in HP SRAM) */
+        if (ptr != (((uint32_t)ble_radio_rx_buffer + 3u) & 0x1ffffu) || aa_lo != (aa << 8)) {
             AA = aa_saved;
             char t[120];
             snprintf(t, sizeof(t), "ERR ble_init ptr %08lx aa %08lx wh %08lx\n", (unsigned long)ptr,
