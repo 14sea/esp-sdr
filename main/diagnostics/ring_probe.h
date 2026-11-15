@@ -858,6 +858,15 @@ static bool ring_probe_command(const char *line) {
         if(off<-2000||off>2000){reply("ERR args\n");return true;}
         c5_fofs=off;rx_ready=false;prepare_rx();reply("OK\n");return true;}
      if(!strcmp(line,"FOFS?")){char t[32];snprintf(t,sizeof(t),"FOFS %d\n",c5_fofs);reply(t);return true;}}
+    {unsigned addr,count;char x;
+     /* REGS? <hex address> <count>: read up to 16 modem registers (0x600a0000-0x600affff). Read only.
+      * The receiver's analog gain can be read back this way: at 5 GHz the word at 0x600a08a8
+      * follows the forced index (03ad4514 for 40..42); at 2.4 GHz 0x600a0894/0898 do. */
+     if(sscanf(line,"REGS? %x %u %c",&addr,&count,&x)==2){
+        if((addr&3u)||addr<0x600a0000u||!count||count>16||addr+4u*count>0x600b0000u){reply("ERR args\n");return true;}
+        char t[200];int k=snprintf(t,sizeof(t),"REGS %08x",addr);
+        for(unsigned j=0;j<count;j++)k+=snprintf(t+k,sizeof(t)-k," %08x",(unsigned)REG_READ(addr+4u*j));
+        snprintf(t+k,sizeof(t)-k,"\n");reply(t);return true;}}
 #endif
     if (sscanf(line, "RINGPROBE %u %c", &rate, &extra) != 1) return false;
     if (rate > 6) {
